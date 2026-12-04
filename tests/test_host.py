@@ -120,6 +120,110 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(host.build_outtmpl("", ""), "%(title)s [%(id)s].%(ext)s")
 
 
+class OtherSitesTest(unittest.TestCase):
+    def test_require_target(self):
+        self.assertEqual(host.require_target({"video_id": "dQw4w9WgXcQ"}),
+                         "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        url = "https://www.tiktok.com/@user/video/7714103616696667423"
+        self.assertEqual(host.require_target({"url": url}), url)
+        for bad in ["file:///etc/passwd", "-o x", "https://a b", "javascript:alert(1)", "", None, "x" * 3000]:
+            with self.assertRaises(host.HostError):
+                host.require_target({"url": bad})
+
+    def test_playlist_link_is_described_as_playlist(self):
+        info = {"_type": "playlist", "title": "tiktok", "entries": [{"url": "https://x"}]}
+        self.assertEqual(host.describe(info, None, "https://www.tiktok.com/@tiktok")["kind"], "playlist")
+
+    def test_tiktok_formats(self):
+        info = {"id": "77", "title": "clip", "uploader": "tiktok", "thumbnail": "https://p16/x.jpg", "duration": 9,
+                "formats": [
+                    fmt("download", "mp4", vcodec="h264", acodec="aac"),  # watermarked, no size info
+                    fmt("bytevc1_720p-0", "mp4", vcodec="h265", acodec="aac", width=720, height=1280, tbr=600, filesize=3),
+                    fmt("h264_720p-0", "mp4", vcodec="h264", acodec="aac", width=720, height=1280, tbr=500, filesize=5),
+                    fmt("bytevc1_1080p-0", "mp4", vcodec="h265", acodec="aac", width=1080, height=1920, filesize=7),
+                    fmt("weird=id", "mp4", vcodec="h264", acodec="aac", width=480, height=854, filesize=1)]}
+        result = host.describe(info, None, "https://www.tiktok.com/@tiktok/video/77")
+        self.assertEqual(result["thumbnail"], "https://p16/x.jpg")
+        by_label = {o["label"]: o["format"] for o in result["options"]}
+        self.assertEqual(by_label, {"1080p": "bytevc1_1080p-0", "720p": "h264_720p-0"})  # h264 wins; bad id dropped
+
+    def test_best_fallback_when_no_heights(self):
+        info = {"duration": 5, "formats": [fmt("hd", "mp4", vcodec="avc1", acodec="aac")]}
+        self.assertEqual([o["key"] for o in host.build_options(info)], ["v-best"])
+        host.validate_option(host.build_options(info)[0])  # the fallback passes the host's own validation
+
+    def test_cookie_file(self):
+        cookies = [{"domain": ".tiktok.com", "path": "/", "name": "ttwid", "value": "abc", "secure": True,
+                    "expires": 1900000000.7},
+                   {"domain": "www.tiktok.com", "path": "/", "name": "sess", "value": "x"},
+                   {"domain": ".tiktok.com", "path": "/", "name": "evil", "value": "a\tb\nc"},
+                   {"domain": "www.tiktok.com", "path": "/", "name": "_waftokenid", "value": "browser-bound"},
+                   {"domain": "bad domain", "name": "n", "value": "v"}, "junk"]
+        args, path = host.site_auth({"cookies": cookies, "user_agent": "Mozilla/5.0 Test"})
+        try:
+            self.assertEqual(args, ["--user-agent", "Mozilla/5.0 Test", "--cookies", path])
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            self.assertEqual(lines[1:], [".tiktok.com\tTRUE\t/\tTRUE\t1900000000\tttwid\tabc",
+                                         "www.tiktok.com\tFALSE\t/\tFALSE\t0\tsess\tx"])
+        finally:
+            host.remove_file(path)
+        self.assertEqual(host.site_auth({}), ([], None))
+        self.assertEqual(host.site_auth({"user_agent": "UA 1"}), (["--user-agent", "UA 1"], None))  # TikTok needs only this
+        self.assertEqual(host.site_auth({"user_agent": "bad\nUA"}), ([], None))
+
+
+class ChannelTest(unittest.TestCase):
+    def test_format_args(self):
+        self.assertEqual(host.channel_format_args("1080"), ["-S", "res:1080,ext:mp4:m4a", "--merge-output-format", "mp4"])
+        self.assertEqual(host.channel_format_args("best")[1], "res,ext:mp4:m4a")
+        self.assertEqual(host.channel_format_args("mp3"),
+                         ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "192K"])
+
+    def test_folder_name(self):
+        self.assertEqual(host.safe_folder_name("Mr: Beast/Clips"), "Mr_ Beast_Clips")
+        for empty in ["", "..", " . ", None]:
+            self.assertEqual(host.safe_folder_name(empty), "Channel")
+
+    def test_progress_counts_whole_channel(self):
+        stats = {"percent": 50.0, "speed": 1000}
+        event = host.channel_progress("j", stats, 3, 10)
+        self.assertEqual((event["percent"], event["item"], event["count"]), (35.0, 4, 10))
+        self.assertEqual(host.channel_progress("j", stats, 10, 10)["item"], 10)
+
+    def test_cookie_files_are_tracked_until_removed(self):
+        _, path = host.site_auth({"cookies": [{"domain": ".a.com", "path": "/", "name": "n", "value": "v"}]})
+        self.assertIn(path, host.COOKIE_FILES)
+        host.remove_file(path)
+        self.assertNotIn(path, host.COOKIE_FILES)
+        self.assertFalse(os.path.exists(path))
+
+    def test_rejects_bad_quality(self):
+        with self.assertRaises(host.HostError):
+            host.download_channel({"quality": "--exec calc", "url": "https://x.com/a"}, None)
+
+
+class InstagramTest(unittest.TestCase):
+    def test_gallery_lines(self):
+        saved = os.path.abspath("nasa/1.jpg")
+        self.assertEqual(host.parse_gallery_line(saved), saved)
+        self.assertEqual(host.parse_gallery_line("# " + saved), saved)  # already downloaded
+        self.assertIsNone(host.parse_gallery_line("[instagram][error] HttpError: '401 Unauthorized'"))
+
+    def test_instagram_links_skip_ytdlp(self):
+        info = host.get_formats({"url": "https://www.instagram.com/nasa/"})
+        self.assertEqual((info["kind"], info["photos"], info["title"]), ("playlist", True, "@nasa"))
+        self.assertEqual(host.get_formats({"url": "https://www.instagram.com/p/DAxkP8kxJXy/"})["title"], "Instagram post")
+
+    def test_instagram_needs_login_cookie(self):
+        params = {"url": "https://www.instagram.com/nasa/", "job_id": "ig-test-0001", "folder": os.path.abspath("."),
+                  "cookies": [{"name": "csrftoken", "value": "x", "domain": ".instagram.com"}]}
+        with self.assertRaises(host.HostError) as ctx:
+            host.download_channel(params, None)
+        self.assertEqual(ctx.exception.code, "LOGIN_REQUIRED")
+        self.assertFalse(host.has_cookie({"cookies": "sessionid"}, "sessionid"))
+
+
 class ClassifyErrorTest(unittest.TestCase):
     def test_known_errors(self):
         cases = {
@@ -131,12 +235,17 @@ class ClassifyErrorTest(unittest.TestCase):
             "ERROR: [youtube] x: This video is unavailable": "REMOVED",
             "ERROR: You have requested merging of multiple formats but ffmpeg is not installed": "FFMPEG_MISSING",
             "ERROR: unable to write data: [Errno 28] No space left on device": "DISK_FULL",
+            "ERROR: [TikTok] 77: Unexpected response from webpage request; please report": "TIKTOK_BLOCKED",
+            "ERROR: Unsupported URL: https://example.com/": "UNSUPPORTED",
+            "[instagram][error] HttpError: '401 Unauthorized' for 'https://www.instagram.com/api/v1/'": "LOGIN_REQUIRED",
+            "[instagram][error] HttpError: '429 Too Many Requests'": "RATE_LIMITED",
         }
         for text, code in cases.items():
             self.assertEqual(host.classify_error(text)[0], code, text)
 
     def test_unknown_error_keeps_message(self):
         self.assertEqual(host.classify_error("ERROR: something odd"), ("YTDLP_ERROR", "something odd"))
+        self.assertEqual(host.classify_error("[instagram][error] NotFoundError: gone"), ("YTDLP_ERROR", "NotFoundError: gone"))
 
 
 if __name__ == "__main__":

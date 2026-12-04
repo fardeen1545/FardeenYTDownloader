@@ -74,3 +74,62 @@ test('statusText', () => {
   assert.equal(F.statusText({ status: 'processing', stage: 'ExtractAudio' }), 'Converting to MP3…');
   assert.equal(F.statusText({ status: 'error', error: 'This video is private.' }), 'This video is private.');
 });
+
+test('parseUrl accepts any http(s) link and rejects the rest', () => {
+  assert.equal(F.parseUrl('tiktok.com/@user/video/123'), 'https://tiktok.com/@user/video/123');
+  assert.equal(F.parseUrl(' https://x.com/a/status/1 '), 'https://x.com/a/status/1');
+  for (const bad of ['', 'hello', 'javascript:alert(1)', 'file:///c:/x', 'ftp://a.com/x', `https://a.com/${'x'.repeat(2100)}`, null]) {
+    assert.equal(F.parseUrl(bad), null, String(bad).slice(0, 40));
+  }
+});
+
+test('channelUrl finds YouTube channels and TikTok profiles', () => {
+  const cases = {
+    'https://www.youtube.com/@MrBeast': 'https://www.youtube.com/@MrBeast',
+    'https://www.youtube.com/@MrBeast/shorts?x=1': 'https://www.youtube.com/@MrBeast', // whole channel, not one tab
+    'https://m.youtube.com/channel/UC123/videos': 'https://www.youtube.com/channel/UC123',
+    'https://www.youtube.com/c/Name': 'https://www.youtube.com/c/Name',
+    'https://www.tiktok.com/@khaby.lame': 'https://www.tiktok.com/@khaby.lame',
+    'https://www.tiktok.com/@khaby.lame/?lang=en': 'https://www.tiktok.com/@khaby.lame',
+  };
+  for (const [input, expected] of Object.entries(cases)) assert.equal(F.channelUrl(input), expected, input);
+  for (const no of [`https://www.youtube.com/watch?v=${ID}`, 'https://www.tiktok.com/@u/video/123',
+    'https://www.tiktok.com/foryou', 'https://evil.com/@MrBeast', 'https://www.youtube.com/', null]) {
+    assert.equal(F.channelUrl(no), null, String(no));
+  }
+});
+
+test('statusText for whole-channel jobs', () => {
+  assert.equal(F.statusText({ status: 'listing', count: 42 }), 'Finding videos… 42 found');
+  assert.equal(F.statusText({ status: 'downloading', percent: 12.4, item: 3, count: 120 }), 'Video 3 of 120 · 12%');
+  assert.equal(F.statusText({ status: 'done', kind: 'channel', saved: 118, count: 120 }), 'Saved 118 of 120 videos');
+  assert.equal(F.statusText({ status: 'done' }), 'Saved');
+  assert.match(F.statusText({ status: 'done', kind: 'channel', saved: 5, count: 5, partial: true }), /run it again/);
+  assert.ok(F.isActive({ status: 'listing' }));
+  assert.equal(F.qualityName('1080'), '1080p');
+  assert.equal(F.qualityName('mp3'), 'MP3 audio');
+});
+
+test('instagramUrl finds profiles and posts', () => {
+  const cases = {
+    'https://www.instagram.com/nasa/': 'https://www.instagram.com/nasa/',
+    'https://instagram.com/nasa': 'https://www.instagram.com/nasa/',
+    'https://www.instagram.com/nasa/reels/': 'https://www.instagram.com/nasa/', // whole profile
+    'https://www.instagram.com/p/DAxkP8kxJXy/?img_index=1': 'https://www.instagram.com/p/DAxkP8kxJXy/',
+    'https://www.instagram.com/nasa/p/DAxkP8kxJXy/': 'https://www.instagram.com/p/DAxkP8kxJXy/',
+    'https://www.instagram.com/reels/C9abc_12/': 'https://www.instagram.com/reel/C9abc_12/',
+    'https://www.instagram.com/reel/C9abc_12': 'https://www.instagram.com/reel/C9abc_12/',
+  };
+  for (const [input, expected] of Object.entries(cases)) assert.equal(F.instagramUrl(input), expected, input);
+  for (const no of ['https://www.instagram.com/', 'https://www.instagram.com/explore/', 'https://www.instagram.com/reels/',
+    'https://www.instagram.com/direct/inbox/', 'https://www.instagram.com/stories/nasa/123/',
+    'https://evil.com/nasa/', 'https://www.tiktok.com/@nasa', null]) {
+    assert.equal(F.instagramUrl(no), null, String(no));
+  }
+});
+
+test('statusText for Instagram jobs (no total known)', () => {
+  assert.equal(F.statusText({ status: 'saving', saved: 7 }), '7 files saved…');
+  assert.equal(F.statusText({ status: 'done', kind: 'channel', saved: 57 }), 'Saved 57 files');
+  assert.ok(F.isActive({ status: 'saving' }));
+});

@@ -2,11 +2,11 @@
   "manifest_version": 3,
   "name": "Fardeen YT Downloader",
   "short_name": "Fardeen YT",
-  "version": "1.0.0",
-  "description": "Download YouTube videos and Shorts in any quality, with file sizes shown before you download.",
+  "version": "1.2.0",
+  "description": "Download YouTube, TikTok, Instagram and other sites' videos and photos, or a whole channel in one click.",
   "minimum_chrome_version": "116",
-  "permissions": ["nativeMessaging", "storage", "activeTab"],
-  "host_permissions": ["*://*.youtube.com/*"],
+  "permissions": ["nativeMessaging", "storage", "cookies"],
+  "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
   },
@@ -29,7 +29,12 @@
   "content_scripts": [
     {
       "matches": ["*://www.youtube.com/*"],
-      "js": ["lib/common.js", "content/selectors.js", "content/content.js"],
+      "js": ["lib/common.js", "content/selectors.js", "content/content.js", "content/channel.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["*://www.tiktok.com/*", "*://www.instagram.com/*"],
+      "js": ["lib/common.js", "content/channel.js"],
       "run_at": "document_idle"
     }
   ]

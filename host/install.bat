@@ -38,7 +38,7 @@ if "%RESULT%"=="1" (
   echo Installation failed. Check the extension ID and try again.
 ) else if "%RESULT%"=="2" (
   echo The helper is registered, but some tools are missing ^(see above^).
-  echo Quick install:  pip install -U yt-dlp    and    winget install Gyan.FFmpeg
+  echo Quick install:  pip install -U yt-dlp gallery-dl    and    winget install Gyan.FFmpeg
 ) else (
   echo Done! Restart Chrome completely, then click the extension icon.
 )
