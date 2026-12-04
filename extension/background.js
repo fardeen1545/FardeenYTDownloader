@@ -2,13 +2,14 @@
 'use strict';
 importScripts('lib/common.js');
 
-const { DEFAULT_SETTINGS, isVideoId, isActive, optionTitle } = FYTD;
+const { DEFAULT_SETTINGS, isVideoId, parseUrl, instagramUrl, isActive, optionTitle, qualityName } = FYTD;
 
 const HOST_NAME = 'com.fardeen.ytdownloader';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 150 * 1000;
 const IDLE_DISCONNECT_MS = 60 * 1000;
 const MAX_FINISHED_JOBS = 25;
+const YOUTUBE_URL_RE = /^https?:\/\/([^/]+\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)(\/|$)/i;
 
 // ------------------------------------------------------------------ job store (chrome.storage.local "jobs")
 
@@ -119,21 +120,32 @@ function applyJobEvent(msg) {
   switch (msg.event) {
     case 'progress':
       return patchJob(msg.job_id, {
-        status: msg.status === 'processing' ? 'processing' : 'downloading',
+        status: ['processing', 'listing', 'saving'].includes(msg.status) ? msg.status : 'downloading',
         percent: typeof msg.percent === 'number' ? msg.percent : 0,
         speed: msg.speed || null,
         eta: typeof msg.eta === 'number' ? msg.eta : null,
         stage: msg.stage || null,
+        ...channelCounts(msg),
       });
     case 'done':
-      return patchJob(msg.job_id, { status: 'done', percent: 100, filepath: msg.filepath, speed: null, eta: null });
+      return patchJob(msg.job_id, {
+        status: 'done', percent: 100, filepath: msg.filepath, speed: null, eta: null, ...channelCounts(msg),
+      });
     case 'cancelled':
-      return patchJob(msg.job_id, { status: 'cancelled', speed: null, eta: null });
+      return patchJob(msg.job_id, { status: 'cancelled', speed: null, eta: null, ...channelCounts(msg) });
     case 'error':
       return patchJob(msg.job_id, { status: 'error', code: msg.code, error: msg.error, speed: null, eta: null });
     default:
       return undefined;
   }
+}
+
+/** Whole-channel jobs report "video <item> of <count>" and how many were saved. */
+function channelCounts(msg) {
+  const counts = {};
+  for (const key of ['item', 'count', 'saved']) if (typeof msg[key] === 'number') counts[key] = msg[key];
+  if (typeof msg.partial === 'boolean') counts.partial = msg.partial;
+  return counts;
 }
 
 /** The open port keeps this worker and the host process alive; release both when idle. */
@@ -155,46 +167,87 @@ async function getSettings() {
   return { ...DEFAULT_SETTINGS, ...(settings || {}) };
 }
 
-function requireVideoId(videoId) {
-  if (!isVideoId(videoId)) throw { code: 'BAD_REQUEST', error: 'Invalid video ID.' };
-  return videoId;
+/** A YouTube video ID, or else any http(s) link: { video_id } or { url } for the host. */
+function requireTarget(videoId, url) {
+  if (videoId !== undefined && videoId !== null) {
+    if (!isVideoId(videoId)) throw { code: 'BAD_REQUEST', error: 'Invalid video ID.' };
+    return { video_id: videoId };
+  }
+  const link = parseUrl(url);
+  if (!link) throw { code: 'BAD_REQUEST', error: 'Invalid link.' };
+  return { url: link };
+}
+
+/**
+ * Other sites refuse yt-dlp as it is: TikTok's firewall blocks its User-Agent, and Vimeo, Instagram and
+ * others need this browser's login cookies. YouTube downloads stay signed-out, as before.
+ */
+async function siteAuth(target) {
+  if (!target.url || YOUTUBE_URL_RE.test(target.url)) return {};
+  const cookies = await chrome.cookies.getAll({ url: target.url }).catch(() => []);
+  return {
+    user_agent: navigator.userAgent,
+    cookies: cookies.map((c) => ({
+      domain: c.domain, path: c.path, secure: c.secure, name: c.name, value: c.value,
+      expires: Math.floor(c.expirationDate || 0),
+    })),
+  };
+}
+
+/** Adds a job row, asks the host to start it, and marks the row failed if the host refuses. */
+async function startJob(job, action, params) {
+  const settings = await getSettings();
+  await updateJobs((jobs) => [job, ...jobs]);
+  try {
+    await callHost(action, {
+      ...params, job_id: job.id, folder: settings.folder, template: settings.filenameTemplate,
+    });
+  } catch (err) {
+    await patchJob(job.id, { status: 'error', code: err.code, error: err.error });
+    throw err;
+  }
+  return { jobId: job.id };
 }
 
 const handlers = {
-  async getFormats({ videoId, force }) {
-    const key = 'fmt:' + requireVideoId(videoId);
+  async getFormats({ videoId, url, force }) {
+    const target = requireTarget(videoId, url);
+    const key = 'fmt:' + (target.video_id || target.url);
     if (!force) {
       const cached = (await chrome.storage.session.get(key))[key];
       if (cached && Date.now() - cached.t < CACHE_TTL_MS) return { info: cached.info, cached: true };
     }
-    const info = await callHost('get_formats', { video_id: videoId });
+    const info = await callHost('get_formats', { ...target, ...(await siteAuth(target)) });
     await chrome.storage.session.set({ [key]: { t: Date.now(), info } });
     return { info };
   },
 
-  async download({ videoId, title, option }) {
-    requireVideoId(videoId);
+  async download({ videoId, url, title, option }) {
+    const target = requireTarget(videoId, url);
     if (!option || typeof option !== 'object' || typeof option.format !== 'string') {
       throw { code: 'BAD_REQUEST', error: 'Invalid download option.' };
     }
-    const settings = await getSettings();
-    const jobId = crypto.randomUUID();
     const job = {
-      id: jobId, videoId, title: String(title || videoId).slice(0, 200), label: optionTitle(option),
+      id: crypto.randomUUID(), videoId: target.video_id, url: target.url,
+      title: String(title || target.video_id || target.url).slice(0, 200), label: optionTitle(option),
       ext: option.ext, size: option.size || null, approx: !!option.approx,
       status: 'starting', percent: 0, createdAt: Date.now(),
     };
-    await updateJobs((jobs) => [job, ...jobs]);
-    try {
-      await callHost('download', {
-        job_id: jobId, video_id: videoId, option,
-        folder: settings.folder, template: settings.filenameTemplate,
-      });
-    } catch (err) {
-      await patchJob(jobId, { status: 'error', code: err.code, error: err.error });
-      throw err;
-    }
-    return { jobId };
+    return startJob(job, 'download', { ...target, option, ...(await siteAuth(target)) });
+  },
+
+  /** Every video of a channel, TikTok profile or playlist, in the default-quality setting; for Instagram
+   *  every photo and reel of a profile or post, in original quality. */
+  async downloadChannel({ url, title }) {
+    const target = requireTarget(undefined, url);
+    const { defaultQuality } = await getSettings();
+    const job = {
+      id: crypto.randomUUID(), kind: 'channel', url: target.url,
+      title: String(title || target.url).slice(0, 200),
+      label: instagramUrl(target.url) ? 'Photos + videos · original' : 'All videos · ' + qualityName(defaultQuality),
+      status: 'starting', percent: 0, createdAt: Date.now(),
+    };
+    return startJob(job, 'download_channel', { ...target, quality: defaultQuality, ...(await siteAuth(target)) });
   },
 
   async cancel({ jobId }) {

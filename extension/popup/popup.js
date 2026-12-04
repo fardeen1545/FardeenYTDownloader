@@ -3,16 +3,17 @@
   'use strict';
 
   const {
-    el, parseVideoId, formatBytes, formatDuration, optionTitle, pickDefault, statusText, isActive,
-    DEFAULT_SETTINGS, QUALITY_CHOICES,
+    el, parseVideoId, parseUrl, channelUrl, instagramUrl, formatBytes, formatDuration, optionTitle, pickDefault, qualityName,
+    statusText, isActive, DEFAULT_SETTINGS, QUALITY_CHOICES,
   } = FYTD;
 
   const SAVED_FLASH_MS = 1800;
   const ABSOLUTE_PATH_RE = /^([A-Za-z]:[\\/]|\\\\|\/|~|%[A-Za-z_]+%|\$HOME)/;
+  const AUTO_FETCH_HOST_RE = /^https:\/\/([^/]+\.)?tiktok\.com\//; // besides YouTube videos and channels
   const $ = (id) => document.getElementById(id);
 
   let settings = { ...DEFAULT_SETTINGS };
-  let current = null; // { videoId, info }
+  let current = null; // { target: { videoId } | { url }, info }
   const jobRows = new Map(); // jobId -> { li, status }
 
   async function send(message) {
@@ -69,30 +70,38 @@
     $('result').replaceChildren(...children.flat().filter(Boolean));
   }
 
+  /** { videoId } for YouTube videos, { url } for anything else (a channel link means the whole channel). */
+  function targetFor(text) {
+    const videoId = parseVideoId(text);
+    if (videoId) return { videoId };
+    const url = channelUrl(text) || instagramUrl(text) || parseUrl(text);
+    return url ? { url } : null;
+  }
+
   async function onFetchSubmit(event) {
     event.preventDefault();
-    const videoId = parseVideoId($('url').value);
-    if (!videoId) {
-      showUrlError('That isn\'t a YouTube video link. Examples: https://www.youtube.com/watch?v=…, https://youtu.be/…, https://www.youtube.com/shorts/…');
+    const target = targetFor($('url').value);
+    if (!target) {
+      showUrlError('That isn\'t a link. Paste a video, channel or playlist link from YouTube, TikTok or another site.');
       return;
     }
     showUrlError('');
-    await fetchFormats(videoId, false);
+    await fetchFormats(target, false);
   }
 
-  async function fetchFormats(videoId, force) {
+  async function fetchFormats(target, force) {
     $('fetch-btn').disabled = true;
     current = null;
     renderResult(el('div', { class: 'center' }, el('div', { class: 'spinner' }), el('p', { class: 'muted' }, 'Fetching qualities and sizes…')));
-    const res = await send({ type: 'getFormats', videoId, force });
+    const res = await send({ type: 'getFormats', ...target, force });
     $('fetch-btn').disabled = false;
     if (!res.ok) {
       if (res.code === 'HOST_MISSING') return checkHost();
       return renderResult(el('div', { class: 'result-error' },
         el('p', { class: 'error', text: res.error }),
-        el('button', { class: 'btn small', type: 'button', onclick: () => fetchFormats(videoId, true) }, 'Try again')));
+        el('button', { class: 'btn small', type: 'button', onclick: () => fetchFormats(target, true) }, 'Try again')));
     }
-    current = { videoId, info: res.info };
+    current = { target, info: res.info };
     renderInfo();
   }
 
@@ -105,14 +114,47 @@
       button);
   }
 
+  function renderPlaylist() {
+    const { info } = current;
+    const button = el('button', { class: 'btn primary', type: 'button' }, info.photos
+      ? 'Download all photos and videos · original'
+      : `Download all videos · ${qualityName(settings.defaultQuality)}`);
+    button.addEventListener('click', () => startChannel(button));
+    renderResult(
+      el('div', { class: 'card' },
+        el('div', { class: 'card-text' },
+          el('div', { class: 'card-title', text: info.title, title: info.title }),
+          el('div', { class: 'card-meta', text: info.photos
+            ? 'Instagram: photos, carousels and reels are saved in a folder named after the account.'
+            : 'Channel or playlist. Every video is saved in its own folder, '
+              + 'in your default quality (change it in Settings).' }))),
+      el('div', { class: 'channel-actions' }, button));
+  }
+
+  async function startChannel(button) {
+    button.disabled = true;
+    const res = await send({ type: 'downloadChannel', url: current.info.url, title: current.info.title });
+    button.disabled = false;
+    if (res.ok) {
+      $('downloads-title').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    if (res.code === 'HOST_MISSING') return checkHost();
+    showUrlError(res.error);
+  }
+
   function renderInfo() {
     const { info } = current;
+    if (info.kind === 'playlist') return renderPlaylist();
     const def = pickDefault(info.options, settings.defaultQuality);
     const videos = info.options.filter((o) => o.kind === 'video');
     const audios = info.options.filter((o) => o.kind === 'audio');
     renderResult(
       el('div', { class: 'card' },
-        el('img', { class: 'thumb', src: info.thumbnail, alt: '', width: 128, height: 72 }),
+        info.thumbnail && el('img', {
+          class: 'thumb', src: info.thumbnail, alt: '', width: 128, height: 72,
+          onerror: (e) => e.target.remove(), // some sites (TikTok) refuse hotlinked thumbnails
+        }),
         el('div', { class: 'card-text' },
           el('div', { class: 'card-title', text: info.title, title: info.title }),
           el('div', { class: 'card-meta', text: info.channel }),
@@ -128,7 +170,7 @@
   async function startDownload(option, button) {
     if (!current) return;
     button.disabled = true;
-    const res = await send({ type: 'download', videoId: current.videoId, title: current.info.title, option });
+    const res = await send({ type: 'download', ...current.target, title: current.info.title, option });
     button.disabled = false;
     if (res.ok) {
       $('downloads-title').scrollIntoView({ behavior: 'smooth', block: 'start' }); // show the new progress row
@@ -159,7 +201,7 @@
   }
 
   function buildJobRow(job) {
-    const indeterminate = job.status === 'processing' || job.status === 'starting';
+    const indeterminate = ['processing', 'starting', 'listing', 'saving'].includes(job.status);
     const li = el('li', { class: 'job ' + job.status },
       el('div', { class: 'job-top' },
         el('span', { class: 'job-title', text: job.title, title: job.title }),
@@ -255,12 +297,15 @@
   async function prefillFromActiveTab() {
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const videoId = tab && tab.url ? parseVideoId(tab.url) : null;
-      if (!videoId) return;
+      const target = tab && tab.url ? targetFor(tab.url) : null;
+      if (!target) return;
       $('url').value = tab.url;
-      await fetchFormats(videoId, false);
+      // Fetch right away where a download is likely; on other sites wait for the Fetch button.
+      if (target.videoId || channelUrl(tab.url) || instagramUrl(tab.url) || AUTO_FETCH_HOST_RE.test(tab.url)) {
+        await fetchFormats(target, false);
+      }
     } catch {
-      // No access to the tab URL (not a YouTube tab): leave the field empty.
+      // No access to the tab URL (e.g. a chrome:// page): leave the field empty.
     }
   }
 

@@ -30,7 +30,7 @@ echo
 case "$RESULT" in
   0) echo "Done! Restart the browser completely, then click the extension icon." ;;
   2) echo "The helper is registered, but some tools are missing (see above)."
-     echo "Quick install:  pip3 install -U yt-dlp   and   brew install ffmpeg  (or: sudo apt install ffmpeg)" ;;
+     echo "Quick install:  pip3 install -U yt-dlp gallery-dl   and   brew install ffmpeg  (or: sudo apt install ffmpeg)" ;;
   *) echo "Installation failed. Check the extension ID and try again." ;;
 esac
 exit "$RESULT"

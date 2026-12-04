@@ -19,22 +19,62 @@
     ['720', '720p'], ['480', '480p'], ['360', '360p'], ['mp3', 'MP3 audio'], ['m4a', 'M4A audio'],
   ]);
 
-  const ACTIVE_STATUSES = Object.freeze(['starting', 'downloading', 'processing']);
+  const ACTIVE_STATUSES = Object.freeze(['starting', 'listing', 'downloading', 'saving', 'processing']);
+  const YT_CHANNEL_PATH_RE = /^\/(@[^/]+|channel\/[^/]+|c\/[^/]+|user\/[^/]+)/;
+  const TIKTOK_PROFILE_PATH_RE = /^\/(@[^/]+)\/?$/;
+  const MAX_URL_LENGTH = 2000;
+  const IG_POST_PATH_RE = /^\/(?:[^/]+\/)?(p|reels?|tv)\/([\w-]+)/;
+  const IG_PROFILE_PATH_RE = /^\/([\w.]{1,30})\/?(?:(?:posts|reels|tagged)\/?)?$/;
+  const IG_NOT_PROFILES = new Set(['p', 'reel', 'reels', 'tv', 'stories', 'explore', 'accounts', 'direct', 'about',
+    'legal', 'developer', 'web', 'api', 'challenge', 'emails', 'session', 'privacy', 'terms', 'oauth', 'share']);
+
+  /** An http(s) URL object for any link ("tiktok.com/@x" gets https://), or null. */
+  function toUrl(input, base) {
+    if (typeof input !== 'string') return null;
+    let text = input.trim();
+    if (!text) return null;
+    if (!base && !/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text;
+    try {
+      const url = new URL(text, base);
+      return url.protocol === 'https:' || url.protocol === 'http:' ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Any http(s) link, normalized (for TikTok, X, Vimeo, channels, playlists…). Null if invalid. */
+  function parseUrl(input) {
+    const url = toUrl(input);
+    return url && url.hostname.includes('.') && url.href.length <= MAX_URL_LENGTH ? url.href : null;
+  }
+
+  /** Whole-channel link for a YouTube channel page or a TikTok profile, else null. */
+  function channelUrl(input) {
+    const url = toUrl(input);
+    if (!url) return null;
+    const host = url.hostname.toLowerCase();
+    const yt = YT_HOST_RE.test(host) && url.pathname.match(YT_CHANNEL_PATH_RE);
+    if (yt) return `https://www.youtube.com/${yt[1]}`; // channel root: Videos, Shorts and Live
+    const tiktok = /(^|\.)tiktok\.com$/.test(host) && url.pathname.match(TIKTOK_PROFILE_PATH_RE);
+    return tiktok ? `https://www.tiktok.com/${tiktok[1]}` : null;
+  }
+
+  /** Instagram profile (https://www.instagram.com/nasa/) or post/reel link, normalized; else null. */
+  function instagramUrl(input) {
+    const url = toUrl(input);
+    if (!url || !/(^|\.)instagram\.com$/i.test(url.hostname)) return null;
+    const post = url.pathname.match(IG_POST_PATH_RE);
+    if (post) return `https://www.instagram.com/${post[1] === 'reels' ? 'reel' : post[1]}/${post[2]}/`;
+    const user = url.pathname.match(IG_PROFILE_PATH_RE);
+    return user && !IG_NOT_PROFILES.has(user[1].toLowerCase()) ? `https://www.instagram.com/${user[1]}/` : null;
+  }
 
   /** Extract an 11-char video ID from any YouTube link (or a bare ID). Returns null if invalid. */
   function parseVideoId(input, base) {
     if (typeof input !== 'string') return null;
-    let text = input.trim();
-    if (!text) return null;
-    if (VIDEO_ID_RE.test(text)) return text;
-    if (!base && !/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'https://' + text;
-    let url;
-    try {
-      url = new URL(text, base);
-    } catch {
-      return null;
-    }
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    if (VIDEO_ID_RE.test(input.trim())) return input.trim();
+    const url = toUrl(input, base);
+    if (!url) return null;
     const host = url.hostname.toLowerCase();
     let id = null;
     if (host === 'youtu.be' || host === 'www.youtu.be') {
@@ -100,17 +140,29 @@
     return mp4First(fitting.filter((o) => o.height === fitting[0].height));
   }
 
+  /** "1080" -> "1080p", "mp3" -> "MP3 audio" (the default-quality setting's own label). */
+  function qualityName(value) {
+    const choice = QUALITY_CHOICES.find(([key]) => key === value);
+    return choice ? choice[1] : String(value || '');
+  }
+
   function statusText(job) {
     switch (job.status) {
       case 'starting': return 'Starting…';
+      case 'listing': return `Finding videos… ${job.count || 0} found`;
+      case 'saving': return `${job.saved || 0} files saved…`;
       case 'downloading': {
         const bits = [`${(job.percent || 0).toFixed(0)}%`];
+        if (job.count) bits.unshift(`Video ${job.item || 1} of ${job.count}`);
         if (job.speed) bits.push(formatSpeed(job.speed));
         if (typeof job.eta === 'number') bits.push(formatDuration(job.eta) + ' left');
         return bits.join(' · ');
       }
       case 'processing': return job.stage === 'ExtractAudio' ? 'Converting to MP3…' : 'Merging video and audio…';
-      case 'done': return 'Saved';
+      case 'done':
+        if (job.kind !== 'channel') return 'Saved';
+        return (job.count ? `Saved ${job.saved || 0} of ${job.count} videos` : `Saved ${job.saved || 0} files`)
+          + (job.partial ? ' · the site stopped listing early, run it again for the rest' : '');
       case 'cancelled': return 'Cancelled';
       case 'interrupted': return 'Interrupted (browser was closed)';
       default: return job.error || 'Failed';
@@ -138,8 +190,8 @@
   }
 
   const api = Object.freeze({
-    DEFAULT_SETTINGS, QUALITY_CHOICES, parseVideoId, isVideoId, formatBytes, formatSpeed,
-    formatDuration, optionTitle, pickDefault, statusText, isActive, el,
+    DEFAULT_SETTINGS, QUALITY_CHOICES, parseVideoId, parseUrl, channelUrl, instagramUrl, isVideoId, formatBytes, formatSpeed,
+    formatDuration, optionTitle, pickDefault, qualityName, statusText, isActive, el,
   });
 
   root.FYTD = api;
